@@ -1,0 +1,160 @@
+name: Bạch Thảo execution access check (read only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/execution-access-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  read-only-access:
+    if: github.repository == 'webnvnesc/bachthao-com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.0-noble
+      options: --ipc=host
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Runner and secret presence
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          SOURCE_REPO_PAT: ${{ secrets.SOURCE_REPO_PAT }}
+          WP_ADMIN_USERNAME: ${{ secrets.WP_ADMIN_USERNAME }}
+          WP_ADMIN_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os
+          print('ACTIONS_RUNNER=PASS')
+          missing=[]
+          for name in ('FTP_SERVER','FTP_USERNAME','FTP_PASSWORD','SOURCE_REPO_PAT','WP_ADMIN_USERNAME','WP_ADMIN_PASSWORD'):
+              present=bool(os.environ.get(name))
+              print('SECRET_'+name+'='+('PRESENT' if present else 'MISSING'))
+              if not present: missing.append(name)
+          if missing: raise SystemExit(1)
+          PY
+      - name: Verify project PAT (read only)
+        if: always()
+        env:
+          SOURCE_REPO_PAT: ${{ secrets.SOURCE_REPO_PAT }}
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from urllib.request import Request,urlopen
+          from urllib.error import HTTPError
+          token=os.environ.get('SOURCE_REPO_PAT','')
+          if not token: raise SystemExit('PAT=MISSING')
+          try:
+              req=Request('https://api.github.com/repos/webnvnesc/bachthao-com',headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','User-Agent':'BachThao-access-check'})
+              with urlopen(req,timeout=15) as res: data=json.load(res)
+              assert data.get('full_name')=='webnvnesc/bachthao-com'
+              print('PAT_REPO_READ=PASS')
+              perms=data.get('permissions',{})
+              for key in ('push','admin'):
+                  print('PAT_'+key.upper()+'='+('YES' if perms.get(key) is True else 'NOT_CONFIRMED'))
+          except HTTPError as error:
+              print('PAT_REPO_READ=FAIL HTTP_'+str(error.code));raise SystemExit(1)
+          except Exception as error:
+              print('PAT_REPO_READ=FAIL '+type(error).__name__);raise SystemExit(1)
+          PY
+      - name: Verify FTPS and WordPress docroot (no writes)
+        if: always()
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import ftplib,os,ssl,re
+          from urllib.parse import urlsplit
+          if not all(os.environ.get(k) for k in ('FTP_SERVER','FTP_USERNAME','FTP_PASSWORD')): raise SystemExit('FTPS=MISSING')
+          raw=os.environ['FTP_SERVER'].strip()
+          if '://' not in raw: raw='ftp://'+raw
+          u=urlsplit(raw)
+          if u.scheme not in ('ftp','ftps') or not u.hostname or u.username or u.password or u.port not in (None,21) or u.path.strip('/') or u.query or u.fragment: raise SystemExit('FTPS=UNSUPPORTED_TARGET')
+          ftp=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=20)
+          try:
+              ftp.connect(u.hostname,u.port or 21)
+              ftp.auth()
+              ftp.login(os.environ['FTP_USERNAME'],os.environ['FTP_PASSWORD'])
+              ftp.prot_p()
+              print('FTPS_LOGIN_TLS=PASS')
+              start=ftp.pwd()
+              candidates=['/domains/bachthao.com/public_html','/public_html',start]
+              found=False
+              for path in dict.fromkeys(candidates):
+                  try:
+                      ftp.cwd(path)
+                      ftp.voidcmd('TYPE I')
+                      size=ftp.size('wp-login.php')
+                      if not size: continue
+                      base=ftp.pwd()
+                      ftp.cwd('wp-admin')
+                      ftp.cwd(base)
+                      found=True;break
+                  except ftplib.error_perm: continue
+              if found:
+                  print('FTPS_WP_DOCROOT_READ=PASS')
+                  try:
+                      result=ftp.sendcmd('MLST .')
+                      m=re.search(r'(?:^|;)perm=([a-z]+)',result.lower())
+                      print('FTPS_DIRECTORY_WRITE_FACT='+('ADVERTISED' if m and ('c' in m.group(1) or 'm' in m.group(1)) else 'NOT_CONFIRMED'))
+                  except ftplib.error_perm: print('FTPS_DIRECTORY_WRITE_FACT=NOT_CONFIRMED')
+              else:
+                  print('FTPS_WP_DOCROOT_READ=NOT_CONFIRMED');raise SystemExit(1)
+          except (OSError,ftplib.Error,ssl.SSLError) as error:
+              print('FTPS=FAIL '+type(error).__name__);raise SystemExit(1)
+          finally:
+              try:ftp.quit()
+              except Exception:ftp.close()
+          PY
+      - name: Install matching browser driver
+        if: always()
+        run: npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.64.0
+      - name: Verify WordPress HTTPS login and admin read access (no CMS writes)
+        if: always()
+        env:
+          WP_ADMIN_USERNAME: ${{ secrets.WP_ADMIN_USERNAME }}
+          WP_ADMIN_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          node <<'JS'
+          const {chromium}=require('playwright');
+          const allowed=u=>u.protocol==='https:'&&['bachthao.com','www.bachthao.com'].includes(u.hostname)&&!u.username&&!u.password;
+          (async()=>{
+            if(!process.env.WP_ADMIN_USERNAME||!process.env.WP_ADMIN_PASSWORD){console.log('WP_LOGIN=MISSING');process.exitCode=1;return;}
+            const browser=await chromium.launch({headless:true});
+            try {
+              const page=await browser.newPage();
+              const login=await page.goto('https://bachthao.com/wp-login.php',{waitUntil:'domcontentloaded',timeout:25000});
+              if(!allowed(new URL(page.url()))){console.log('WP_LOGIN=UNSAFE_REDIRECT');process.exitCode=1;return;}
+              console.log('WP_HTTPS_STATUS='+login.status());
+              const form=page.locator('#loginform');
+              if(await form.count()!==1){console.log('WP_LOGIN=FORM_NOT_FOUND');process.exitCode=1;return;}
+              const action=await form.evaluate(el=>el.action);
+              if(!allowed(new URL(action))){console.log('WP_LOGIN=UNSAFE_FORM_ACTION');process.exitCode=1;return;}
+              // One login attempt; do not bypass CAPTCHA or MFA.
+              await page.locator('#user_login').fill(process.env.WP_ADMIN_USERNAME);
+              await page.locator('#user_pass').fill(process.env.WP_ADMIN_PASSWORD);
+              await Promise.allSettled([page.waitForURL(u=>allowed(u)&&u.pathname.startsWith('/wp-admin'),{timeout:20000}),page.locator('#wp-submit').click()]);
+              const u=new URL(page.url());
+              if(!allowed(u)||!u.pathname.startsWith('/wp-admin')||await page.locator('#login_error').count()){
+                console.log('WP_LOGIN=NOT_CONFIRMED');process.exitCode=1;return;
+              }
+              console.log('WP_LOGIN=PASS');
+              const menu=await page.locator('#adminmenu').count();
+              console.log('WP_ADMIN_DASHBOARD='+(menu?'PASS':'NOT_CONFIRMED'));
+              for(const [label,selector] of [['POSTS','#menu-posts'],['PAGES','#menu-pages'],['PLUGINS','#menu-plugins'],['USERS','#menu-users'],['SETTINGS','#menu-settings']]){
+                console.log('WP_MENU_'+label+'='+((await page.locator(selector).count())?'VISIBLE':'NOT_CONFIRMED'));
+              }
+              const settings=await page.goto(u.origin+'/wp-admin/options-general.php',{waitUntil:'domcontentloaded',timeout:20000});
+              const confirmed=allowed(new URL(page.url()))&&settings.status()===200&&await page.locator('form[action="options.php"]').count()>0;
+              console.log('WP_MANAGE_OPTIONS_READ='+(confirmed?'PASS':'NOT_CONFIRMED'));
+              if(!confirmed)process.exitCode=1;
+            } catch(e) {console.log('WP_CHECK=FAIL '+e.name);process.exitCode=1;}
+            finally {await browser.close();}
+          })().catch(e=>{console.log('WP_CHECK=FAIL '+e.name);process.exitCode=1;});
+          JS
