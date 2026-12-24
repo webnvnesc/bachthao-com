@@ -58,15 +58,16 @@ jobs:
                 console.log('CACHE_MENU='+JSON.stringify(menu));
                 let clicked=false;
                 // Restrict to well-known site-local page cache purge controls.
-                for(const id of ['wp-admin-bar-litespeed-menu-purge-all','wp-admin-bar-rocket-purge-all','wp-admin-bar-wpfc-clearcache']){
+                for(const id of ['wp-admin-bar-delete-cache','wp-admin-bar-litespeed-menu-purge-all','wp-admin-bar-rocket-purge-all','wp-admin-bar-wpfc-clearcache']){
                   const a=p.locator('#'+id+' > a');
                   if(await a.count()!==1)continue;
-                  const label=(await a.innerText().catch(async()=>await a.textContent())).trim();
+                  const label=(await a.textContent()).trim();
                   const href=await a.evaluate(e=>e.href);
                   if(!allowed(new URL(href))||!/purge|clear|cache|xóa|xoá|dọn/i.test(label))continue;
                   stage='purge';
                   // Native authenticated cache purge URL, scope restricted to this WordPress site.
                   if(!/purge|clear|cache|litespeed|rocket|wpfc/i.test(new URL(href).pathname+new URL(href).search))continue;
+                  console.log('NATIVE_PURGE_ROUTE_VERIFIED='+id);
                   await p.goto(href,{waitUntil:'domcontentloaded',timeout:40000});
                   console.log('SITE_CACHE_NATIVE_PURGE='+id);clicked=true;break;
                 }
