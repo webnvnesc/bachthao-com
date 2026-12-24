@@ -1,0 +1,114 @@
+name: Adjust Bạch Thảo native container width
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/adjust-layout.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bachthao-native-layout
+  cancel-in-progress: false
+jobs:
+  native-customizer:
+    if: github.repository == 'webnvnesc/bachthao-com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.0-noble
+      options: --ipc=host
+    steps:
+      - run: npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.64.0
+      - name: Preview then publish the single backed-up setting
+        env:
+          WP_ADMIN_USERNAME: ${{ secrets.WP_ADMIN_USERNAME }}
+          WP_ADMIN_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        shell: bash
+        run: |
+          node <<'JS'
+          const {chromium}=require('playwright');
+          const allowed=u=>u.protocol==='https:'&&['bachthao.com','www.bachthao.com'].includes(u.hostname)&&!u.username&&!u.password;
+          const pause=ms=>new Promise(r=>setTimeout(r,ms));
+          function measure(){
+            const sels=['.header-inner','.container','.row','.section-content','.footer-wrapper'];
+            const result={viewport:innerWidth,scroll:document.documentElement.scrollWidth,items:{}};
+            for(const sel of sels){const e=[...document.querySelectorAll(sel)].find(x=>x.getBoundingClientRect().width>0&&x.getBoundingClientRect().height>0);if(e){const b=e.getBoundingClientRect(),s=getComputedStyle(e);result.items[sel]={width:Math.round(b.width),left:Math.round(b.x),max:s.maxWidth}}}
+            return result;
+          }
+          const good=(m,min=0)=>m&&m.scroll<=m.viewport+3&&m.items['.container']?.width>=Math.min(min,m.viewport-35)&&m.items['.header-inner']?.width>=Math.min(min,m.viewport-35);
+          (async()=>{
+            let browser,stage='login',published=false;
+            try{
+              browser=await chromium.launch({headless:true});
+              const page=await browser.newPage({viewport:{width:2400,height:1050}});
+              await page.goto('https://bachthao.com/wp-login.php',{waitUntil:'domcontentloaded',timeout:25000});
+              if(!allowed(new URL(page.url()))||!allowed(new URL(await page.locator('#loginform').evaluate(el=>el.action))))throw Error('Unsafe login target');
+              await page.locator('#user_login').fill(process.env.WP_ADMIN_USERNAME);
+              await page.locator('#user_pass').fill(process.env.WP_ADMIN_PASSWORD);
+              await Promise.allSettled([page.waitForURL(u=>allowed(u)&&u.pathname.startsWith('/wp-admin'),{timeout:20000}),page.locator('#wp-submit').click()]);
+              if(!allowed(new URL(page.url()))||!new URL(page.url()).pathname.startsWith('/wp-admin')||await page.locator('#login_error').count())throw Error('Login unconfirmed');
+              stage='customizer';
+              await page.goto('https://bachthao.com/wp-admin/customize.php',{waitUntil:'domcontentloaded',timeout:30000});
+              await page.waitForFunction(()=>window.wp?.customize?.control?.('site_width')&&wp.customize.state('saved').get()===true,{timeout:30000});
+              const initial=await page.evaluate(()=>{
+                const c=wp.customize.control('site_width'), p=c.params, n=c.container?.find('input[type=number]')?.[0];
+                return {width:String(wp.customize('site_width').get()),mode:String(wp.customize('body_layout').get()),header:String(wp.customize('header_width').get()),min:Number(n?.min||p.choices?.min||0),max:Number(n?.max||p.choices?.max||0),step:Number(n?.step||p.choices?.step||1)};
+              });
+              console.log('ORIGINAL_SETTINGS='+JSON.stringify(initial));
+              if(initial.width!=='1180'||initial.mode!=='full-width'||initial.header!=='container')throw Error('Backup mismatch; no update');
+              let target=Math.min(2560,initial.max||2560);
+              if(initial.step>1)target=initial.min+Math.floor((target-initial.min)/initial.step)*initial.step;
+              if(!Number.isFinite(target)||target<1900)throw Error('Native control range too narrow');
+              console.log('TARGET_WIDTH='+target);
+              stage='preview';
+              await page.evaluate(val=>{wp.customize('site_width').set(String(val));},target);
+              await pause(1500);
+              let preview=null;
+              for(let i=0;i<18;i++){
+                for(const frame of page.frames().filter(f=>f!==page.mainFrame())){
+                  try {if(!allowed(new URL(frame.url()))||await frame.locator('#wrapper').count()!==1)continue;preview=await frame.evaluate(measure);if(good(preview,Math.min(target-40,1880))&&preview.viewport>=1500)break;}
+                  catch{}
+                }
+                if(good(preview,Math.min(target-40,1880))&&preview.viewport>=1500)break;
+                await pause(1000);
+              }
+              console.log('PREVIEW='+JSON.stringify(preview));
+              if(!good(preview,Math.min(target-40,1880))||preview.viewport<1500)throw Error('Preview failed; no publish');
+              const dirty=await page.evaluate(()=>{let a=[];wp.customize.each(s=>{if(s._dirty)a.push(s.id)});return a;});
+              console.log('DIRTY_COUNT='+dirty.length+' EXPECTED_ONLY='+String(dirty.length===1&&dirty[0]==='site_width'));
+              if(dirty.length!==1||dirty[0]!=='site_width')throw Error('Unexpected settings dirty; no publish');
+              stage='publish';
+              const save=page.locator('#save');
+              if(!(await save.isVisible())||!(await save.isEnabled()))throw Error('Publish button unavailable');
+              await save.click();
+              await page.waitForFunction(()=>wp.customize.state('saved').get()===true,{timeout:30000});
+              published=true;
+              console.log('CUSTOMIZER_PUBLISH_ACK=PASS');
+              stage='persisted-read';
+              await page.reload({waitUntil:'domcontentloaded',timeout:30000});
+              await page.waitForFunction(()=>window.wp?.customize?.control?.('site_width'),{timeout:20000});
+              const persisted=await page.evaluate(()=>({width:String(wp.customize('site_width').get()),mode:String(wp.customize('body_layout').get()),header:String(wp.customize('header_width').get())}));
+              console.log('PERSISTED='+JSON.stringify(persisted));
+              if(persisted.width!==String(target)||persisted.mode!=='full-width'||persisted.header!=='container')throw Error('Persisted mismatch');
+              stage='public-qa';
+              const pub=await browser.newPage();
+              for (const width of [1366,1920,2560,390]){
+                await pub.setViewportSize({width,height:900});
+                const res=await pub.goto('https://bachthao.com/',{waitUntil:'domcontentloaded',timeout:25000});
+                await pause(900);
+                const m=await pub.evaluate(measure);
+                console.log('LIVE_HOME '+width+' '+res.status()+' '+JSON.stringify(m));
+                if(res.status()!==200||!good(m,Math.min(target-40,width-35))) {
+                  const fresh=await pub.goto('https://bachthao.com/?layout-verification='+Date.now(),{waitUntil:'domcontentloaded',timeout:25000});
+                  await pause(700);
+                  const f=await pub.evaluate(measure);
+                  console.log('LIVE_HOME_UNCACHED '+width+' '+fresh.status()+' '+JSON.stringify(f));
+                  if(fresh.status()!==200||!good(f,Math.min(target-40,width-35)))throw Error('Public layout unconfirmed');
+                  console.log('CACHE_STALE='+width);
+                }
+              }
+              console.log('LIVE_LAYOUT_QA=PASS');
+            }catch(e){console.log('LAYOUT_ERROR_STAGE='+stage+' PUBLISHED='+published+' ERROR='+e.name);process.exitCode=1}
+            finally{if(browser)await browser.close()}
+          })();
+          JS
