@@ -1,0 +1,83 @@
+name: Refresh Bạch Thảo layout cache
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refresh-layout-cache.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bachthao-native-layout
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.repository == 'webnvnesc/bachthao-com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.0-noble
+    steps:
+      - run: npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.64.0
+      - name: Detect stale HTML, use installed site's native page cache action if available, verify
+        env:
+          WP_ADMIN_USERNAME: ${{ secrets.WP_ADMIN_USERNAME }}
+          WP_ADMIN_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        shell: bash
+        run: |
+          node <<'JS'
+          const {chromium}=require('playwright');
+          const allowed=u=>u.protocol==='https:'&&['bachthao.com','www.bachthao.com'].includes(u.hostname)&&!u.username&&!u.password;
+          const pause=ms=>new Promise(r=>setTimeout(r,ms));
+          async function check(browser,width,tag){
+            const p=await browser.newPage({viewport:{width,height:900}});
+            try {
+              const res=await p.goto('https://bachthao.com/',{waitUntil:'domcontentloaded',timeout:30000});
+              await pause(900);
+              const h=res.headers(),headers={};
+              for(const k of ['x-litespeed-cache','cf-cache-status','x-cache','age','cache-control','server','x-proxy-cache','x-rocket-cache'])if(h[k])headers[k]=h[k].slice(0,100);
+              const m=await p.evaluate(()=>({viewport:innerWidth,scroll:document.documentElement.scrollWidth,container:Math.round(document.querySelector('.container').getBoundingClientRect().width),max:getComputedStyle(document.querySelector('.container')).maxWidth,header:Math.round(document.querySelector('.header-inner').getBoundingClientRect().width),row:Math.round(document.querySelector('.row').getBoundingClientRect().width)}));
+              console.log(tag+' '+width+' '+res.status()+' '+JSON.stringify(m)+' CACHE_HEADERS='+JSON.stringify(headers));
+              return res.status()===200&&m.scroll<=width+3&&m.container>=Math.min(2530,width)-5&&m.header>=Math.min(2530,width)-5&&m.row>=Math.min(2530,width)-5&&m.max==='2530px';
+            } finally{await p.close()}
+          }
+          (async()=>{
+            let browser,stage='baseline';
+            try{
+              browser=await chromium.launch({headless:true});
+              if(!(await check(browser,1920,'BEFORE_PURGE'))){
+                stage='login';
+                const p=await browser.newPage();
+                await p.goto('https://bachthao.com/wp-login.php',{waitUntil:'domcontentloaded',timeout:40000});
+                if(!allowed(new URL(p.url()))||!allowed(new URL(await p.locator('#loginform').evaluate(el=>el.action))))throw Error('Unsafe login target');
+                await p.locator('#user_login').fill(process.env.WP_ADMIN_USERNAME);
+                await p.locator('#user_pass').fill(process.env.WP_ADMIN_PASSWORD);
+                await Promise.allSettled([p.waitForURL(u=>allowed(u)&&u.pathname.startsWith('/wp-admin'),{timeout:25000}),p.locator('#wp-submit').click()]);
+                if(!allowed(new URL(p.url()))||!new URL(p.url()).pathname.startsWith('/wp-admin')||await p.locator('#login_error').count())throw Error('Login unconfirmed');
+                stage='detect';
+                const menu=await p.locator('#wpadminbar li[id]').evaluateAll(els=>els.filter(e=>/cache|purge|rocket|litespeed|fastest/i.test(e.id)).map(e=>({id:e.id,label:(e.querySelector(':scope > a')?.textContent||'').trim().slice(0,70)})).slice(0,50));
+                console.log('CACHE_MENU='+JSON.stringify(menu));
+                let clicked=false;
+                // Restrict to well-known site-local page cache purge controls.
+                for(const id of ['wp-admin-bar-litespeed-menu-purge-all','wp-admin-bar-rocket-purge-all','wp-admin-bar-wpfc-clearcache']){
+                  const a=p.locator('#'+id+' > a');
+                  if(await a.count()!==1)continue;
+                  const label=(await a.innerText().catch(async()=>await a.textContent())).trim();
+                  const href=await a.evaluate(e=>e.href);
+                  if(!allowed(new URL(href))||!/purge|clear|cache|xóa|xoá|dọn/i.test(label))continue;
+                  stage='purge';
+                  // Native authenticated cache purge URL, scope restricted to this WordPress site.
+                  if(!/purge|clear|cache|litespeed|rocket|wpfc/i.test(new URL(href).pathname+new URL(href).search))continue;
+                  await p.goto(href,{waitUntil:'domcontentloaded',timeout:40000});
+                  console.log('SITE_CACHE_NATIVE_PURGE='+id);clicked=true;break;
+                }
+                if(!clicked){console.log('NATIVE_CACHE_ACTION_NOT_FOUND');process.exitCode=1;return}
+                await pause(1500);
+              }else console.log('CACHE_ALREADY_CURRENT');
+              stage='final';
+              let pass=true;
+              for(const width of [1366,1920,2560,390])pass=(await check(browser,width,'LIVE_DEFAULT'))&&pass;
+              console.log('DEFAULT_URL_QA='+(pass?'PASS':'FAIL'));if(!pass)process.exitCode=1;
+            } catch(e){console.log('REFRESH_ERROR_STAGE='+stage+' ERROR='+e.name);process.exitCode=1}
+            finally{if(browser)await browser.close()}
+          })();
+          JS
