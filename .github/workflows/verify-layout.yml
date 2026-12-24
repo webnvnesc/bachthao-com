@@ -1,0 +1,50 @@
+name: Verify Bạch Thảo public layout
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-layout.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.0-noble
+    steps:
+      - run: npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.64.0
+      - name: Read-only desktop and mobile layout verification
+        shell: bash
+        run: |
+          node <<'JS'
+          const {chromium}=require('playwright');
+          const base='https://bachthao.com/';
+          const allowed=u=>u.protocol==='https:'&&['bachthao.com','www.bachthao.com'].includes(u.hostname)&&!u.search&&!u.hash&&!u.username&&!u.password;
+          (async()=>{
+            const b=await chromium.launch({headless:true});let pass=true;
+            try{
+              const pages=[base];
+              for(const width of [1366,1920,2560,390]){
+                const p=await b.newPage({viewport:{width,height:900}});
+                for(const url of pages.slice()){
+                  const r=await p.goto(url,{waitUntil:'domcontentloaded',timeout:30000});
+                  await p.waitForTimeout(900);
+                  const m=await p.evaluate(()=>{
+                    const pick=sel=>[...document.querySelectorAll(sel)].find(e=>{const b=e.getBoundingClientRect();return b.width>0&&b.height>0&&getComputedStyle(e).visibility!=='hidden'});
+                    const measure=sel=>{const e=pick(sel);if(!e)return null;const r=e.getBoundingClientRect();return {w:Math.round(r.width),x:Math.round(r.x),max:getComputedStyle(e).maxWidth}};
+                    return {viewport:innerWidth,scroll:document.documentElement.scrollWidth,container:measure('.container'),row:measure('.row'),header:measure('.header-inner'),productCount:[...document.querySelectorAll('.product-small,.product-category')].filter(e=>e.getBoundingClientRect().width>0).length};
+                  });
+                  const ok=r.status()===200&&m.scroll<=width+3&&m.container?.max==='2530px'&&m.header?.max==='2530px'&&m.container.w>=Math.min(width,2530)-5&&m.header.w>=Math.min(width,2530)-5;
+                  pass=pass&&ok;console.log('VERIFY '+new URL(url).pathname+' '+width+' '+JSON.stringify(m)+' '+(ok?'PASS':'FAIL'));
+                  if(url===base&&width===1366){
+                    const links=await p.evaluate(()=>['.product-small a[href]','.product-category a[href]'].map(s=>[...document.querySelectorAll(s)].map(a=>a.href).find(h=>h.startsWith(location.origin+'/')&&!h.includes('?')&&!h.includes('#'))).filter(Boolean));
+                    for(const href of links){if(allowed(new URL(href))&&!pages.includes(href))pages.push(href)}
+                  }
+                }
+                await p.close();
+              }
+              console.log('VERIFY_RESULT='+(pass?'PASS':'FAIL'));if(!pass)process.exitCode=1;
+            }catch(e){console.log('VERIFY_ERROR='+e.name);process.exitCode=1}finally{await b.close()}
+          })();
+          JS
