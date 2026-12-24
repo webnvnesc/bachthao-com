@@ -1,0 +1,27 @@
+{
+  "site": "https://bachthao.com",
+  "theme": "flatsome",
+  "captured": "2026-12-24T05:15:55Z",
+  "source": "WordPress Customizer authenticated read, Actions run 51515933434",
+  "settings": {
+    "site_width": "1180",
+    "body_layout": "full-width",
+    "header_width": "container",
+    "site_width_boxed": "1180"
+  },
+  "public_baseline": {
+    "desktop_1920": {
+      "container_width": 1150,
+      "container_x": 385
+    },
+    "desktop_1366": {
+      "container_width": 1150,
+      "container_x": 108
+    },
+    "mobile_390": {
+      "container_width": 390,
+      "scroll_width": 390
+    }
+  },
+  "restore": "Appearance > Customize > Layout > Container width (px): 1180; publish only that setting. Other recorded settings are not intended to change."
+}
